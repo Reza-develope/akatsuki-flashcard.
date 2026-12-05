@@ -3,20 +3,23 @@ name: Build Akatsuki APK
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, master]
 
 permissions:
   contents: read
 
+# Kalau ada push beruntun (mis. upload berkas bertahap), run lama dibatalkan dan hanya yang terbaru dibangun.
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Extract Akatsuki project
-        run: unzip -oq Akatsuki-Flashcard-Crimson-Android.zip -d source
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -29,36 +32,48 @@ jobs:
           distribution: temurin
           java-version: 21
 
+      # Percobaan kedua (--legacy-peer-deps) hanya jalan kalau yang pertama gagal; sekaligus jadi ulang otomatis bila jaringan sempat putus.
       - name: Install dependencies
-        working-directory: source/flashcard-akatsuki (v26)
-        run: npm install
+        run: npm install --no-audit --no-fund || npm install --no-audit --no-fund --legacy-peer-deps
 
       - name: Prepare web app
-        working-directory: source/flashcard-akatsuki (v26)
         run: npm run build:web
 
+      # Folder android/ dibuat ulang tiap build; rm -rf mencegah galat bila folder lama ikut ter-upload ke repo.
       - name: Add Android platform
-        working-directory: source/flashcard-akatsuki (v26)
-        run: npx cap add android
+        run: |
+          rm -rf android
+          npx cap add android
+
+      - name: Add native backup plugin (Simpan sebagai)
+        run: node scripts/add-native.cjs
 
       - name: Generate Akatsuki icons and splash screen
-        working-directory: source/flashcard-akatsuki (v26)
         run: npx capacitor-assets generate --android
 
       - name: Sync Capacitor
-        working-directory: source/flashcard-akatsuki (v26)
         run: npx cap sync android
 
-      - name: Build APK
-        working-directory: source/flashcard-akatsuki (v26)/android
+      - name: Build debug APK
+        working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Ringkasan APK
+        run: |
+          APK=android/app/build/outputs/apk/debug/app-debug.apk
+          ls -lh "$APK"
+          {
+            echo "### APK siap diunduh"
+            echo "Unduh artifact **Akatsuki-Flashcard-Crimson-APK** di bagian Artifacts (bawah halaman ini), ekstrak ZIP-nya, lalu pasang \`app-debug.apk\`."
+            echo "Ukuran APK: $(du -h "$APK" | cut -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: Akatsuki-Flashcard-Crimson-APK
-          path: source/flashcard-akatsuki (v26)/android/app/build/outputs/apk/debug/app-debug.apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
