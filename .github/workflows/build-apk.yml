@@ -3,77 +3,130 @@ name: Build Akatsuki APK
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
+    branches:
+      - main
 
 permissions:
   contents: read
 
-# Kalau ada push beruntun (mis. upload berkas bertahap), run lama dibatalkan dan hanya yang terbaru dibangun.
 concurrency:
-  group: build-apk-${{ github.ref }}
+  group: akatsuki-apk-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
+
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node
+      - name: Find and extract Akatsuki source ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          shopt -s nullglob
+          zip_files=( *.zip )
+
+          if (( ${#zip_files[@]} == 0 )); then
+            echo "::error::Tidak ada file ZIP di akar repository. Upload ZIP source Akatsuki ke repository."
+            exit 1
+          fi
+
+          mkdir -p _build/extracted
+          found_project=""
+
+          for archive in "${zip_files[@]}"; do
+            echo "Memeriksa: ${archive}"
+            rm -rf _build/extracted/*
+            if ! unzip -q "$archive" -d _build/extracted; then
+              echo "ZIP tidak valid, dilewati: ${archive}"
+              continue
+            fi
+
+            package_file="$(find _build/extracted -maxdepth 5 -type f -name package.json -print -quit)"
+            if [[ -n "$package_file" ]]; then
+              candidate_root="${package_file%/package.json}"
+              if [[ -f "$candidate_root/index.html" && -f "$candidate_root/capacitor.config.json" ]]; then
+                found_project="$candidate_root"
+                echo "Source Akatsuki ditemukan di: ${found_project}"
+                break
+              fi
+            fi
+          done
+
+          if [[ -z "$found_project" ]]; then
+            echo "::error::ZIP ditemukan, tetapi tidak berisi package.json, index.html, dan capacitor.config.json pada struktur proyek yang didukung."
+            echo "Pastikan yang di-upload adalah ZIP source Akatsuki, bukan ZIP hasil build APK."
+            exit 1
+          fi
+
+          mkdir -p app
+          cp -a "$found_project"/. app/
+          test -f app/package.json
+          test -f app/index.html
+          test -f app/capacitor.config.json
+          echo "Source berhasil disiapkan."
+
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Setup Java
+      - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
 
-      # Percobaan kedua (--legacy-peer-deps) hanya jalan kalau yang pertama gagal; sekaligus jadi ulang otomatis bila jaringan sempat putus.
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('app/package.json') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
       - name: Install dependencies
-        run: npm install --no-audit --no-fund || npm install --no-audit --no-fund --legacy-peer-deps
+        working-directory: app
+        run: npm install --no-audit --no-fund
 
       - name: Prepare web app
+        working-directory: app
         run: npm run build:web
 
-      # Folder android/ dibuat ulang tiap build; rm -rf mencegah galat bila folder lama ikut ter-upload ke repo.
-      - name: Add Android platform
-        run: |
-          rm -rf android
-          npx cap add android
+      - name: Create Android project
+        working-directory: app
+        run: npx cap add android
 
-      - name: Add native backup plugin (Simpan sebagai)
+      - name: Install Akatsuki native file plugin
+        working-directory: app
         run: node scripts/add-native.cjs
 
-      - name: Generate Akatsuki icons and splash screen
+      - name: Generate Android icons and splash screen
+        working-directory: app
         run: npx capacitor-assets generate --android
 
       - name: Sync Capacitor
+        working-directory: app
         run: npx cap sync android
 
       - name: Build debug APK
-        working-directory: android
+        working-directory: app/android
+        shell: bash
         run: |
+          set -euo pipefail
           chmod +x gradlew
-          ./gradlew assembleDebug --stacktrace
-
-      - name: Ringkasan APK
-        run: |
-          APK=android/app/build/outputs/apk/debug/app-debug.apk
-          ls -lh "$APK"
-          {
-            echo "### APK siap diunduh"
-            echo "Unduh artifact **Akatsuki-Flashcard-Crimson-APK** di bagian Artifacts (bawah halaman ini), ekstrak ZIP-nya, lalu pasang \`app-debug.apk\`."
-            echo "Ukuran APK: $(du -h "$APK" | cut -f1)"
-          } >> "$GITHUB_STEP_SUMMARY"
+          ./gradlew --no-daemon --stacktrace assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Akatsuki-Flashcard-Crimson-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: Akatsuki-Flashcard-v31-APK
+          path: app/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 14
