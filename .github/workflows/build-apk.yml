@@ -16,63 +16,133 @@ jobs:
   build:
     name: Build Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
 
       - name: Set up Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
-      - name: Install Android SDK
-        uses: android-actions/setup-android@v3
+      # v4 no longer asks Google's retired "tools" SDK package for installation.
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
 
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
+      # Single-ZIP upload mode: put Akatsuki-Flashcard-v55-GitHub-APK.zip
+      # in the repository root. The workflow extracts and flattens its v55/ folder.
+      # If the source is already checked in as normal files, this step leaves it alone.
+      - name: Extract uploaded project ZIP (if present)
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$GITHUB_WORKSPACE/Akatsuki-Flashcard-v55-GitHub-APK.zip"
 
-      - name: Prepare web app
+          if [[ -f "$archive" ]]; then
+            echo "Found project archive: $(basename "$archive")"
+            temp_dir="$RUNNER_TEMP/akatsuki-project-source"
+            rm -rf "$temp_dir"
+            mkdir -p "$temp_dir"
+            unzip -q "$archive" -d "$temp_dir"
+
+            project_root="$temp_dir"
+            if [[ ! -f "$project_root/package.json" ]]; then
+              package_file="$(find "$temp_dir" -mindepth 2 -maxdepth 5 -type f -name package.json -print -quit)"
+              if [[ -n "$package_file" ]]; then
+                project_root="$(dirname "$package_file")"
+              fi
+            fi
+
+            if [[ ! -f "$project_root/package.json" ]]; then
+              echo "::error::The uploaded ZIP does not contain a project package.json."
+              find "$temp_dir" -maxdepth 3 -type f | head -80
+              exit 1
+            fi
+
+            # Preserve the workflow already checked out from the repository.
+            rsync -a --exclude='.git/' --exclude='.github/' "$project_root/" "$GITHUB_WORKSPACE/"
+            echo "Project source extracted into the repository workspace."
+          else
+            echo "No project ZIP found; using source files already present in the repository."
+          fi
+
+          for required in package.json capacitor.config.json scripts/prepare-web.cjs scripts/add-native.cjs native/MainActivity.java native/AkatsukiFilesPlugin.java; do
+            if [[ ! -f "$GITHUB_WORKSPACE/$required" ]]; then
+              echo "::error::Required project file is missing: $required"
+              exit 1
+            fi
+          done
+
+      - name: Install Node dependencies
+        run: npm install --no-audit --no-fund --no-progress
+
+      - name: Prepare web assets
         run: npm run build:web
 
-      - name: Generate Android project
+      - name: Create Android project
         run: npx cap add android
 
-      - name: Generate Android icons and splash assets
+      - name: Generate Android app icons and splash screen
         run: npx capacitor-assets generate --android
 
-      - name: Sync Capacitor and install native plugin
+      # Install the custom Java plugin and stable debug signing config explicitly.
+      # The package.json Capacitor hook also runs before cap sync; this script is idempotent.
+      - name: Apply Akatsuki native integration
+        run: node scripts/add-native.cjs
+
+      - name: Sync Capacitor Android project
         run: npx cap sync android
+
+      - name: Verify native integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          java_dir="android/app/src/main/java/com/akatsuki/flashcard"
+          test -s "$java_dir/MainActivity.java"
+          test -s "$java_dir/AkatsukiFilesPlugin.java"
+          grep -q 'registerPlugin(AkatsukiFilesPlugin.class)' "$java_dir/MainActivity.java"
+          grep -q 'akatsuki-debug.keystore' android/app/build.gradle
+          echo "AkatsukiFiles plugin and persistent debug signing are configured."
 
       - name: Build debug APK
         working-directory: android
-        run: chmod +x gradlew && ./gradlew --no-daemon assembleDebug
+        run: chmod +x gradlew && ./gradlew --no-daemon --stacktrace assembleDebug
 
-      - name: Package APK into ZIP
+      - name: Verify and package APK
         shell: bash
         run: |
+          set -euo pipefail
+          apk="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$apk"
           mkdir -p dist
-          cp android/app/build/outputs/apk/debug/app-debug.apk dist/Akatsuki-Flashcard.apk
+          cp "$apk" dist/Akatsuki-Flashcard.apk
           cat > dist/README-INSTALASI.txt <<'TXT'
-          AKATSUKI FLASHCARD - APK
+          AKATSUKI FLASHCARD - APK DEBUG
 
-          1. Ekstrak ZIP ini.
+          1. Ekstrak file ZIP ini.
           2. Buka Akatsuki-Flashcard.apk di perangkat Android.
-          3. Izinkan instalasi dari sumber ini jika Android memintanya.
+          3. Izinkan pemasangan dari sumber ini jika Android memintanya.
 
-          Ini adalah APK debug untuk penggunaan/pengujian pribadi.
+          APK ini adalah build debug untuk penggunaan dan pengujian pribadi.
           TXT
-          cd dist
-          zip -9 Akatsuki-Flashcard-APK.zip Akatsuki-Flashcard.apk README-INSTALASI.txt
+          (cd dist && zip -9 Akatsuki-Flashcard-APK.zip Akatsuki-Flashcard.apk README-INSTALASI.txt)
+          unzip -t dist/Akatsuki-Flashcard-APK.zip
+          sha256sum dist/Akatsuki-Flashcard.apk > dist/SHA256SUMS.txt
 
       - name: Upload APK ZIP artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Akatsuki-Flashcard-APK
           path: dist/Akatsuki-Flashcard-APK.zip
@@ -80,9 +150,11 @@ jobs:
           retention-days: 30
 
       - name: Upload raw APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Akatsuki-Flashcard-APK-raw
-          path: dist/Akatsuki-Flashcard.apk
+          path: |
+            dist/Akatsuki-Flashcard.apk
+            dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
